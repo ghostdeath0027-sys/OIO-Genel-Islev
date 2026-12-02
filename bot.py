@@ -11,7 +11,7 @@ import random
 import datetime
 
 
-TOKEN = "YENI_TOKEN_BURAYA"
+TOKEN = os.getenv("TOKEN")
 
 GUILD_ID = 800660675444604941
 
