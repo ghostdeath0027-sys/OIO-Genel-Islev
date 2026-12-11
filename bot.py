@@ -76,7 +76,23 @@ ROL_LOG_ROLLER = {
     1567617296460030123,
     1460792420127211602,
     1567616807916015616,
+    1078756785596399676,
+    1429531702195388437,
+    1578723693671088228,  # Oyun Like Favori
+    1578723743176462397,  # Like Favori Yetkilisi
 }
+
+# Like Favori / SS onay sistemi
+SS_KANAL_ID = 1578722952655151115
+SS_YETKILI_ROL_ID = 1578723743176462397
+SS_VERILECEK_ROL_ID = 1578723693671088228
+SS_LOG_KANAL_ID = 1577742670325874840
+SS_DOSYA = "ss_onay.json"
+ss_veri = {}  # message_id -> data
+
+KOMUT_DOSYA = "komutlar.json"
+komut_ayar = {"kapali": []}  # kapali komut adlari (qualified_name)
+
 
 # Yoklama
 YOKLAMA_DOSYA = "yoklama.json"
@@ -99,6 +115,7 @@ SISTEMLER = {
     "caps": "Caps",
     "cekilis": "Çekiliş",
     "bot_cevap": "Bot Cevabı",
+    "like_favori": "Like Favori SS",
 }
 
 KAPSAMLAR = {
@@ -295,6 +312,35 @@ if isinstance(_yok, dict):
 
 def yoklama_kaydet():
     json_kaydet(YOKLAMA_DOSYA, yoklama_veri)
+
+_ss = json_yukle(SS_DOSYA, {})
+if isinstance(_ss, dict):
+    ss_veri.update(_ss)
+
+def ss_kaydet():
+    json_kaydet(SS_DOSYA, ss_veri)
+
+_kom = json_yukle(KOMUT_DOSYA, {})
+if isinstance(_kom, dict):
+    komut_ayar["kapali"] = list(_kom.get("kapali", []))
+
+def komut_kaydet():
+    json_kaydet(KOMUT_DOSYA, komut_ayar)
+
+def komut_acik(ad: str) -> bool:
+    return ad not in set(komut_ayar.get("kapali", []))
+
+def komut_degistir(ad: str) -> bool:
+    kapali = set(komut_ayar.get("kapali", []))
+    if ad in kapali:
+        kapali.discard(ad)
+        komut_ayar["kapali"] = list(kapali)
+        komut_kaydet()
+        return True
+    kapali.add(ad)
+    komut_ayar["kapali"] = list(kapali)
+    komut_kaydet()
+    return False
 
 def sure_ayristir(metin: str) -> int:
     """1sa 27dk 30sn / 1s 27d 30s / 90 / 1:27:30 gibi süreleri saniyeye çevirir."""
@@ -560,13 +606,38 @@ class OneriButton(discord.ui.Button):
         )
 
 
+class OneriPersistentView(discord.ui.View):
+    """Bot yeniden baslayinca butonlarin calismasi icin klasik View kaydi."""
+
+    def __init__(self, oneri_id: str):
+        super().__init__(timeout=None)
+        oneri_id = str(oneri_id)
+        oneri = oneri_verileri.get(oneri_id, {})
+        disabled = oneri.get("status", "pending") != "pending"
+        self.add_item(OneriButton(oneri_id, "up", "Mantıklı",
+                                  discord.ButtonStyle.success, disabled))
+        self.add_item(OneriButton(oneri_id, "down", "Mantıksız",
+                                  discord.ButtonStyle.danger, disabled))
+        self.add_item(OneriButton(oneri_id, "approve", "Onayla",
+                                  discord.ButtonStyle.success, disabled))
+        self.add_item(OneriButton(oneri_id, "reject", "Reddet",
+                                  discord.ButtonStyle.danger, disabled))
+
+
 class OneriView(discord.ui.LayoutView):
 
     def __init__(self, oneri_id):
         super().__init__(timeout=None)
 
         oneri_id = str(oneri_id)
-        oneri = oneri_verileri[oneri_id]
+        oneri = oneri_verileri.get(oneri_id)
+        if not oneri:
+            self.add_item(discord.ui.Container(
+                discord.ui.TextDisplay("Bu öneri artık mevcut değil."),
+                accent_colour=discord.Color.red()
+            ))
+            return
+
 
         durum = oneri["status"]
 
@@ -639,8 +710,16 @@ async def on_ready():
     global views_registered, slash_yuklendi
 
     if not views_registered:
-        for oneri_id in oneri_verileri.keys():
-            bot.add_view(OneriView(oneri_id))
+        pending = 0
+        for oneri_id, oneri in list(oneri_verileri.items()):
+            if oneri.get("status") != "pending":
+                continue
+            try:
+                bot.add_view(OneriPersistentView(str(oneri_id)))
+                pending += 1
+            except Exception as e:
+                print(f"Oneri view kayit hatasi {oneri_id}: {e}")
+        print(f"Bekleyen oneri butonlari yuklendi: {pending}")
 
         bot.add_view(MesaiPanelView())
         bot.add_view(WlPanelView())
@@ -660,6 +739,13 @@ async def on_ready():
                 except Exception:
                     pass
 
+        for sid, sd in list(ss_veri.items()):
+            if not sd.get("bitti"):
+                try:
+                    bot.add_view(SsOnayView(sid, int(sd.get("user_id", 0))))
+                except Exception:
+                    pass
+
         views_registered = True
 
     if not mesai_dongusu.is_running():
@@ -667,6 +753,9 @@ async def on_ready():
 
     if not cekilis_dongusu.is_running():
         cekilis_dongusu.start()
+
+    if not hatirlatici_dongusu.is_running():
+        hatirlatici_dongusu.start()
 
     if not slash_yuklendi:
         slash_yuklendi = True
@@ -761,6 +850,10 @@ async def on_message(message):
 
         oneri_verileri[oneri_id]["message_id"] = oneri_mesaji.id
         verileri_kaydet()
+        try:
+            bot.add_view(OneriPersistentView(oneri_id))
+        except Exception as e:
+            print(f"Oneri persistent kayit hatasi: {e}")
 
 
         try:
@@ -912,6 +1005,18 @@ def mesai_kaydet():
 
 mesai_yukle()
 
+# Varsayilanlari sistem kaydina isle
+mesai_verisi["sistem"].setdefault("komut_kanal_id", MESAI_KOMUT_KANAL_ID)
+mesai_verisi["sistem"].setdefault("log_kanal_id", MESAI_LOG_KANAL_ID)
+
+
+def mesai_komut_kanal_id():
+    return int(mesai_verisi["sistem"].get("komut_kanal_id") or MESAI_KOMUT_KANAL_ID)
+
+
+def mesai_log_kanal_id():
+    return int(mesai_verisi["sistem"].get("log_kanal_id") or MESAI_LOG_KANAL_ID)
+
 
 def sure_yaz(saniye):
     saniye = int(max(0, saniye))
@@ -1050,7 +1155,7 @@ async def kullanici_adlarini_ekle(metin):
 
 
 async def mesai_log(metin, renk):
-    kanal = await kanal_getir(MESAI_LOG_KANAL_ID)
+    kanal = await kanal_getir(mesai_log_kanal_id())
 
     if kanal is None:
         return
@@ -1434,10 +1539,10 @@ async def mesai_dongusu():
 
 
 async def kanal_kontrol(interaction):
-    if interaction.channel_id != MESAI_KOMUT_KANAL_ID:
+    if interaction.channel_id != mesai_komut_kanal_id():
         await gizli_yanit(
             interaction,
-            f"Bu komut sadece <#{MESAI_KOMUT_KANAL_ID}> kanalında kullanılabilir."
+            f"Bu komut sadece <#{mesai_komut_kanal_id()}> kanalında kullanılabilir."
         )
         return False
 
@@ -2560,21 +2665,39 @@ class KontrolView(discord.ui.LayoutView):
             f"{sn}s | {len(bot_sil_ayar.get('kanallar', []))} kanal | "
             f"{len(bot_sil_ayar.get('muaf_roller', []))} muaf rol"
         )
+        ek_durum = (
+            f"Komut mesaj silme: {'Açık' if komut_temizle.get('aktif') else 'Kapalı'} "
+            f"({len(komut_temizle.get('kanallar', []))} kanal, {len(komut_temizle.get('muaf_roller', []))} muaf rol)\n"
+            f"Sa-as: {'Açık' if sa_as_ayar.get('aktif') else 'Kapalı'} | "
+            f"Hatırlatıcı: {'Açık' if hatirlatici.get('aktif') else 'Kapalı'}"
+        )
 
         self.add_item(
             discord.ui.Container(
                 discord.ui.TextDisplay("## Kontrol Paneli"),
                 discord.ui.TextDisplay(durum),
                 discord.ui.TextDisplay(bot_sil_durum),
+                discord.ui.TextDisplay(ek_durum),
                 discord.ui.Separator(),
-                discord.ui.ActionRow(*[KpButton(s) for s in sistemler[:4]]),
-                discord.ui.ActionRow(*[KpButton(s) for s in sistemler[4:8]]),
+                discord.ui.ActionRow(*[KpButton(s) for s in sistemler[:3]]),
+                discord.ui.ActionRow(*[KpButton(s) for s in sistemler[3:6]]),
+                discord.ui.ActionRow(*[KpButton(s) for s in sistemler[6:9]]),
                 discord.ui.ActionRow(KpWlButton()),
                 discord.ui.ActionRow(
                     BotMesajToggleButton(),
                     BotMesajAyarButton(),
-                    OtoCevapPanelButton()
+                    OtoCevapPanelButton(),
+                    KomutTemizleToggle(),
+                    KomutTemizleAyarButton()
                 ),
+                discord.ui.ActionRow(
+                    SaAsToggle(),
+                    HatirlaticiToggle(),
+                    HatirlaticiAyarButton(),
+                    HatirlaticiKanalButton(),
+                    MesaiDuzenleButton()
+                ),
+                discord.ui.ActionRow(HatirlaticiSimdiGonderButton()),
                 accent_colour=discord.Color.blurple()
             )
         )
@@ -3396,7 +3519,8 @@ MOD_TAG_YETKILI_ROL_ID = 1261812259852910622
 MOD_TAG_BASMA_ROL_ID = 1091082089794916352
 BOT_SAHIBI_ID = OWNER_ID
 KARA_LISTE_WEBHOOK_ADI = "OİO | Kara Liste"
-KARA_LISTE_AVATAR_URL = ""  # Kara liste görselinin doğrudan URL'sini buraya ekleyin.
+KARA_LISTE_AVATAR_URL = ""  # Opsiyonel HTTPS URL; bos ise kara_avatar.jpg kullanilir
+KARA_LISTE_AVATAR_DOSYA = "kara_avatar.jpg"
 
 KARA_LISTE_DOSYA = "kara_liste.json"
 OTO_CEVAP_DOSYA = "oto_cevap.json"
@@ -3464,10 +3588,18 @@ if not isinstance(kara_veri, dict):
     kara_veri = {"kisiler": [], "gruplar": [], "kamplar": [], "kodlar": {}}
 for _k in ("kisiler", "gruplar", "kamplar"):
     kara_veri.setdefault(_k, [])
+# Eski kamp kayıtlarını yeni grup/kamp listesine taşı; hiçbir kayıt kaybolmasın.
+kara_veri["gruplar"] = list(dict.fromkeys(
+    list(kara_veri.get("gruplar", [])) + list(kara_veri.get("kamplar", []))
+))
+kara_veri["kamplar"] = []
 kara_veri.setdefault("kodlar", {})
 
 def kara_kaydet():
     json_kaydet(KARA_LISTE_DOSYA, kara_veri)
+
+# Taşınan eski kamp kayıtlarını dosyaya yaz.
+kara_kaydet()
 
 def oto_kaydet():
     json_kaydet(OTO_CEVAP_DOSYA, oto_veri)
@@ -3478,18 +3610,13 @@ def kara_sablon():
         for k in kara_veri["kisiler"]
     ) or "Henüz kişi yok"
     grup_satirlari = "\n".join(f"> {x}" for x in kara_veri["gruplar"]) or "> Henüz grup yok"
-    kamp_satirlari = "\n".join(f"> {x}" for x in kara_veri["kamplar"]) or "> Henüz kamp yok"
     kod_satirlari = "\n".join(f"({k}) {v}" for k, v in kara_veri["kodlar"].items())
     return (
         "```md\n| OİO | Osmanlı Ordusu\n\n"
         "Kara Liste Kişiler:\n\n"
         + kisi_satirlari
         + "\n\n"
-        "Kara Liste Kamplar:\n\n"
-        + kamp_satirlari
-        + "\n\n"
-        "İttifak ordusunun karalistesinde olan kamplar...\n\n"
-        "Kara Liste Gruplar:\n\n"
+        "Kara Liste Gruplar/Kamplar:\n\n"
         + grup_satirlari
         + "\n\n"
         "Kara Liste Kodları:\n\n"
@@ -3509,41 +3636,148 @@ def kara_sablon():
         "```"
     )
 
-async def kara_liste_guncelle(guild, kanal):
-    # Önceki kara liste webhook'larını kaldırıp mesajı webhook üzerinden bırakır.
-    for wh in await kanal.webhooks():
-        if wh.name == KARA_LISTE_WEBHOOK_ADI:
-            try: await wh.delete(reason="Kara liste mesajı yenileniyor")
-            except discord.HTTPException: pass
-    wh = await kanal.create_webhook(name=KARA_LISTE_WEBHOOK_ADI)
+async def kara_avatar_bytes():
     try:
-        content = kara_sablon().replace("```md\n", "").replace("\n```", "")
-        avatar_bytes = None
-        if KARA_LISTE_AVATAR_URL:
+        if os.path.isfile(KARA_LISTE_AVATAR_DOSYA):
+            with open(KARA_LISTE_AVATAR_DOSYA, "rb") as f:
+                return f.read()
+    except OSError:
+        pass
+    if KARA_LISTE_AVATAR_URL:
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(KARA_LISTE_AVATAR_URL, timeout=10) as response:
+                    if response.status == 200:
+                        return await response.read()
+        except Exception:
+            pass
+    return None
+
+
+async def kara_liste_guncelle(guild, kanal):
+    """Kara listeyi WEBHOOK ile gonderir (dosya yok)."""
+    if kanal is None:
+        return
+
+    avatar = await kara_avatar_bytes()
+    wh = None
+    try:
+        for w in await kanal.webhooks():
+            if w.name == KARA_LISTE_WEBHOOK_ADI:
+                wh = w
+                break
+    except discord.HTTPException as e:
+        print(f"kara webhook liste hata: {e}")
+
+    if wh is None:
+        try:
+            kwargs = {"name": KARA_LISTE_WEBHOOK_ADI}
+            if avatar:
+                kwargs["avatar"] = avatar
+            wh = await kanal.create_webhook(**kwargs)
+        except discord.HTTPException as e:
+            print(f"kara webhook olusturma hata: {e}")
+            return
+
+    if avatar:
+        try:
+            await wh.edit(avatar=avatar, name=KARA_LISTE_WEBHOOK_ADI)
+        except discord.HTTPException:
+            pass
+
+    # Ham sablon (md code block ile)
+    raw = kara_sablon().strip()
+    if raw.startswith("```"):
+        body = raw
+    else:
+        body = f"```md\n{raw}\n```"
+
+    send_kw = {
+        "username": KARA_LISTE_WEBHOOK_ADI,
+        "allowed_mentions": discord.AllowedMentions.none(),
+    }
+
+    # 1) Tek content mesaji (2000 alti)
+    if len(body) <= 2000:
+        try:
+            await wh.send(content=body, **send_kw)
             try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(KARA_LISTE_AVATAR_URL, timeout=15) as response:
-                        if response.status == 200:
-                            avatar_bytes = await response.read()
-            except Exception:
-                avatar_bytes = None
-        # Discord content limit is 2000 chars; split only at line boundaries.
-        chunks = []
-        current = ""
-        for line in content.splitlines(keepends=True):
-            if len(current) + len(line) > 1750 and current:
-                chunks.append(current); current = ""
-            current += line
-        if current: chunks.append(current)
-        for chunk in chunks:
-            kwargs = {"content": "```md\n" + chunk + "\n```",
-                      "allowed_mentions": discord.AllowedMentions.none()}
-            if avatar_bytes:
-                kwargs["avatar"] = avatar_bytes
-            await wh.send(**kwargs)
-    finally:
-        try: await wh.delete(reason="Mesaj gönderildi; webhook kaldırılıyor")
-        except discord.HTTPException: pass
+                await wh.delete(reason="Kara liste mesajı gönderildi; geçici webhook temizlendi.")
+            except discord.HTTPException as e:
+                print(f"kara webhook silme hata: {e}")
+            return
+        except discord.HTTPException as e:
+            print(f"kara webhook content hata: {e}")
+
+    # 2) Embed ile (description max 4096) — hâlâ webhook, dosya degil
+    # Sablonu parcala, tek seferde en fazla 10 embed
+    plain = kara_sablon().replace("```md\n", "").replace("\n```", "").strip()
+    chunks = []
+    cur = ""
+    for line in plain.splitlines(keepends=True):
+        if len(cur) + len(line) > 3900 and cur:
+            chunks.append(cur)
+            cur = line
+        else:
+            cur += line
+    if cur:
+        chunks.append(cur)
+    if not chunks:
+        chunks = ["(bos)"]
+
+    embeds = []
+    for i, ch in enumerate(chunks[:10]):
+        desc = f"```md\n{ch}```"
+        if len(desc) > 4096:
+            desc = desc[:4090] + "```"
+        if i == 0:
+            embeds.append(discord.Embed(
+                title="OİO | Kara Liste",
+                description=desc,
+                color=discord.Color.dark_red(),
+            ))
+        else:
+            embeds.append(discord.Embed(
+                description=desc,
+                color=discord.Color.dark_red(),
+            ))
+
+    try:
+        await wh.send(embeds=embeds, **send_kw)
+        try:
+            await wh.delete(reason="Kara liste mesajı gönderildi; geçici webhook temizlendi.")
+        except discord.HTTPException as e:
+            print(f"kara webhook silme hata: {e}")
+        return
+    except discord.HTTPException as e:
+        print(f"kara webhook embed hata: {e}")
+
+    # 3) Son care: kisa content parcalari (yine webhook, dosya yok)
+    plain = kara_sablon().strip()
+    part = ""
+    parts = []
+    for line in plain.splitlines(keepends=True):
+        if len(part) + len(line) > 1900 and part:
+            parts.append(part)
+            part = line
+        else:
+            part += line
+    if part:
+        parts.append(part)
+    for i, p in enumerate(parts[:5]):
+        try:
+            await wh.send(
+                content=f"```md\n{p}\n```"[:2000],
+                **send_kw,
+            )
+        except discord.HTTPException as e:
+            print(f"kara webhook parca {i} hata: {e}")
+            break
+    try:
+        await wh.delete(reason="Kara liste mesajı gönderildi; geçici webhook temizlendi.")
+    except discord.HTTPException as e:
+        print(f"kara webhook silme hata: {e}")
+
 
 def kara_yetkili(interaction):
     return any(r.id == KARA_LISTE_YETKILI_ROL_ID for r in getattr(interaction.user, "roles", []))
@@ -3568,6 +3802,382 @@ class BotMesajToggleButton(discord.ui.Button):
         bot_sil_ayar["aktif"] = not bool(bot_sil_ayar.get("aktif", True))
         bot_sil_kaydet()
         await interaction.response.edit_message(view=KontrolView())
+
+
+
+# ---------------- Komut mesajı temizleme (kullanıcı mesajları) ----------------
+KOMUT_TEMIZLE_DOSYA = "komut_mesaj_sil.json"
+komut_temizle = json_yukle(KOMUT_TEMIZLE_DOSYA, {
+    "aktif": False, "kanallar": [], "muaf_roller": []
+})
+komut_temizle.setdefault("aktif", False)
+komut_temizle.setdefault("kanallar", [])
+komut_temizle.setdefault("muaf_roller", [])
+
+def komut_temizle_kaydet():
+    json_kaydet(KOMUT_TEMIZLE_DOSYA, komut_temizle)
+
+class KomutTemizleToggle(discord.ui.Button):
+    def __init__(self):
+        acik = bool(komut_temizle.get("aktif"))
+        super().__init__(label=f"Komut mesaj silme: {'Açık' if acik else 'Kapalı'}",
+                         style=discord.ButtonStyle.success if acik else discord.ButtonStyle.danger)
+    async def callback(self, interaction):
+        if not await bot_yonetici_mi(interaction.user):
+            await gizli_yanit(interaction, "Bu işlem için yetkin yok."); return
+        komut_temizle["aktif"] = not komut_temizle.get("aktif", False)
+        komut_temizle_kaydet()
+        await interaction.response.edit_message(view=KontrolView())
+
+class KomutTemizleAyarButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(label="Komut Silme Ayarları", style=discord.ButtonStyle.secondary)
+    async def callback(self, interaction):
+        if not await bot_yonetici_mi(interaction.user):
+            await gizli_yanit(interaction, "Bu işlem için yetkin yok."); return
+        await interaction.response.send_message(
+            "Çalışacağı kanalları ve muaf rolleri aşağıdan seç. Seçimler anında kaydedilir.",
+            view=KomutTemizleSecimView(), ephemeral=True
+        )
+
+class KomutKanalSelect(discord.ui.ChannelSelect):
+    def __init__(self):
+        super().__init__(placeholder="Çalışacağı kanalları seç", min_values=0, max_values=25,
+                         channel_types=[discord.ChannelType.text, discord.ChannelType.news])
+    async def callback(self, interaction):
+        komut_temizle["kanallar"] = [x.id for x in self.values]
+        komut_temizle_kaydet()
+        await interaction.response.send_message(f"{len(self.values)} kanal kaydedildi.", ephemeral=True)
+
+class KomutMuafRolSelect(discord.ui.RoleSelect):
+    def __init__(self):
+        super().__init__(placeholder="Muaf rolleri seç", min_values=0, max_values=25)
+    async def callback(self, interaction):
+        komut_temizle["muaf_roller"] = [x.id for x in self.values]
+        komut_temizle_kaydet()
+        await interaction.response.send_message(f"{len(self.values)} muaf rol kaydedildi.", ephemeral=True)
+
+class KomutTemizleSecimView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=300)
+        self.add_item(KomutKanalSelect())
+        self.add_item(KomutMuafRolSelect())
+
+@bot.listen("on_message")
+async def komut_mesajlarini_temizle(message):
+    if message.author.bot or not komut_temizle.get("aktif"):
+        return
+    if message.guild is None or message.channel.id not in set(komut_temizle.get("kanallar", [])):
+        return
+    muaf = set(komut_temizle.get("muaf_roller", []))
+    if muaf and any(r.id in muaf for r in getattr(message.author, "roles", [])):
+        return
+    try:
+        await message.delete()
+    except discord.HTTPException as e:
+        print(f"Komut mesajı silinemedi: {e}")
+
+# ---------------- Sa-as karşılama ----------------
+SA_AS_KANAL_ID = 1439064569803833406
+SA_AS_DOSYA = "sa_as.json"
+sa_as_ayar = json_yukle(SA_AS_DOSYA, {"aktif": False})
+sa_as_ayar.setdefault("aktif", False)
+
+def sa_as_kaydet():
+    json_kaydet(SA_AS_DOSYA, sa_as_ayar)
+
+class SaAsToggle(discord.ui.Button):
+    def __init__(self):
+        acik = bool(sa_as_ayar.get("aktif"))
+        super().__init__(label=f"Sa-as: {'Açık' if acik else 'Kapalı'}",
+                         style=discord.ButtonStyle.success if acik else discord.ButtonStyle.danger)
+    async def callback(self, interaction):
+        if not await bot_yonetici_mi(interaction.user):
+            await gizli_yanit(interaction, "Bu işlem için yetkin yok."); return
+        sa_as_ayar["aktif"] = not sa_as_ayar.get("aktif", False)
+        sa_as_kaydet()
+        await interaction.response.edit_message(view=KontrolView())
+
+def sa_as_normalize(text):
+    import unicodedata
+    text = unicodedata.normalize("NFKD", text.casefold()).replace("ı", "i")
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9 ]+", " ", text).strip()
+
+@bot.listen("on_message")
+async def sa_as_cevapla(message):
+    if message.author.bot or not sa_as_ayar.get("aktif"):
+        return
+    if message.channel.id != SA_AS_KANAL_ID:
+        return
+    normalized = sa_as_normalize(message.content)
+    if normalized in {"sa", "selamun aleykum", "selamin aleykum", "selamun aleykum"}:
+        try:
+            await message.channel.send("Aleyküm Selam, Hoşgeldin")
+        except discord.HTTPException as e:
+            print(f"Sa-as cevap hatası: {e}")
+
+# ---------------- Hatırlatıcı ----------------
+HATIRLATICI_DOSYA = "hatirlatici.json"
+hatirlatici = json_yukle(HATIRLATICI_DOSYA, {
+    "aktif": False, "mesaj": "Hatırlatma!", "aralik": 5400, "kanallar": [],
+    "sonraki": 0, "gunler": [], "saat_araligi": ""
+})
+for _k, _v in {
+    "aktif": False, "mesaj": "Hatırlatma!", "aralik": 5400, "kanallar": [],
+    "sonraki": 0, "gunler": [], "saat_araligi": ""
+}.items():
+    hatirlatici.setdefault(_k, _v)
+
+
+def hatirlatici_kaydet():
+    json_kaydet(HATIRLATICI_DOSYA, hatirlatici)
+
+
+_GUN_ALIASES = {
+    "pazartesi": 0, "pzt": 0,
+    "sali": 1, "salı": 1,
+    "carsamba": 2, "çarşamba": 2, "cars": 2,
+    "persembe": 3, "perşembe": 3,
+    "cuma": 4,
+    "cumartesi": 5, "cts": 5,
+    "pazar": 6, "paz": 6,
+}
+
+
+def hatirlatici_gunleri_ayristir(metin):
+    temiz = str(metin or "").strip().lower()
+    if not temiz:
+        return []
+    parcalar = re.split(r"[\s,;]+", temiz)
+    sonuc = []
+    for parca in parcalar:
+        gun = _GUN_ALIASES.get(parca)
+        if gun is None:
+            raise ValueError(f"Geçersiz gün: {parca}")
+        if gun not in sonuc:
+            sonuc.append(gun)
+    return sonuc
+
+
+def hatirlatici_saat_araligi_ayristir(metin):
+    temiz = str(metin or "").strip()
+    if not temiz:
+        return ""
+    parcalar = temiz.split()
+    if len(parcalar) != 2:
+        raise ValueError("Saat aralığını '12:00 19:00' şeklinde yaz.")
+    try:
+        bas = datetime.datetime.strptime(parcalar[0], "%H:%M").time()
+        bit = datetime.datetime.strptime(parcalar[1], "%H:%M").time()
+    except ValueError:
+        raise ValueError("Saatleri 24 saat biçiminde, örneğin '12:00 19:00' yaz.")
+    if bas == bit:
+        raise ValueError("Başlangıç ve bitiş saati aynı olamaz.")
+    return f"{bas.strftime('%H:%M')} {bit.strftime('%H:%M')}"
+
+
+def hatirlatici_zamani_uygun_mu():
+    simdi = datetime.datetime.now()
+    gunler = hatirlatici.get("gunler") or []
+    if gunler and simdi.weekday() not in gunler:
+        return False
+    aralik = str(hatirlatici.get("saat_araligi") or "").strip()
+    if not aralik:
+        return True
+    bas_str, bit_str = aralik.split()
+    bas = datetime.datetime.strptime(bas_str, "%H:%M").time()
+    bit = datetime.datetime.strptime(bit_str, "%H:%M").time()
+    su_an = simdi.time()
+    if bas < bit:
+        return bas <= su_an < bit
+    # Gece yarısını aşan aralık, ör. 22:00 06:00
+    return su_an >= bas or su_an < bit
+
+
+async def hatirlatici_mesajlarini_gonder():
+    gonderilen = 0
+    for kanal_id in list(hatirlatici.get("kanallar", [])):
+        kanal = bot.get_channel(int(kanal_id))
+        if kanal is None:
+            try:
+                kanal = await bot.fetch_channel(int(kanal_id))
+            except (discord.HTTPException, discord.NotFound, discord.Forbidden):
+                continue
+        try:
+            await kanal.send(
+                str(hatirlatici.get("mesaj", "Hatırlatma!")),
+                allowed_mentions=discord.AllowedMentions.none()
+            )
+            gonderilen += 1
+        except discord.HTTPException as e:
+            print(f"Hatırlatıcı gönderilemedi ({kanal_id}): {e}")
+    return gonderilen
+
+
+class HatirlaticiToggle(discord.ui.Button):
+    def __init__(self):
+        acik = bool(hatirlatici.get("aktif"))
+        super().__init__(label=f"Hatırlatıcı: {'Açık' if acik else 'Kapalı'}",
+                         style=discord.ButtonStyle.success if acik else discord.ButtonStyle.danger)
+    async def callback(self, interaction):
+        if not await bot_yonetici_mi(interaction.user):
+            await gizli_yanit(interaction, "Bu işlem için yetkin yok."); return
+        hatirlatici["aktif"] = not hatirlatici.get("aktif", False)
+        if hatirlatici["aktif"]:
+            # Açıldığı anda ilk gönderimi yap; sonraki gönderimler aralığa göre planlanır.
+            hatirlatici["sonraki"] = time.time()
+        hatirlatici_kaydet()
+        await interaction.response.edit_message(view=KontrolView())
+
+
+class HatirlaticiAyarButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(label="Hatırlatıcı Ayarları", style=discord.ButtonStyle.secondary)
+    async def callback(self, interaction):
+        if not await bot_yonetici_mi(interaction.user):
+            await gizli_yanit(interaction, "Bu işlem için yetkin yok."); return
+        await interaction.response.send_modal(HatirlaticiModal())
+
+
+class HatirlaticiModal(discord.ui.Modal, title="Hatırlatıcı Ayarları"):
+    mesaj = discord.ui.TextInput(label="Gönderilecek mesaj", style=discord.TextStyle.paragraph,
+                                 max_length=1800, required=True)
+    aralik = discord.ui.TextInput(label="Aralık (örn. 1 saat 30 dakika)", max_length=60, required=True)
+    gunler = discord.ui.TextInput(label="Günler (boş = her gün)", placeholder="Pazartesi Salı Çarşamba",
+                                  max_length=150, required=False)
+    saatler = discord.ui.TextInput(label="Saat aralığı (boş = her saat)", placeholder="12:00 19:00",
+                                   max_length=20, required=False)
+    def __init__(self):
+        super().__init__()
+        self.mesaj.default = str(hatirlatici.get("mesaj", "Hatırlatma!"))[:1800]
+        self.aralik.default = "1 saat 30 dakika"
+        mevcut_gunler = hatirlatici.get("gunler") or []
+        gun_adlari = ["Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar"]
+        self.gunler.default = " ".join(gun_adlari[g] for g in mevcut_gunler)
+        self.saatler.default = str(hatirlatici.get("saat_araligi", ""))
+    async def on_submit(self, interaction):
+        saniye = sure_ayristir(str(self.aralik.value))
+        if saniye < 60 or saniye > 2592000:
+            await interaction.response.send_message("Aralık en az 1 dakika, en fazla 30 gün olmalı.", ephemeral=True)
+            return
+        try:
+            gunler = hatirlatici_gunleri_ayristir(self.gunler.value)
+            saat_araligi = hatirlatici_saat_araligi_ayristir(self.saatler.value)
+        except ValueError as e:
+            await interaction.response.send_message(str(e), ephemeral=True)
+            return
+        hatirlatici["mesaj"] = str(self.mesaj.value)
+        hatirlatici["aralik"] = saniye
+        hatirlatici["gunler"] = gunler
+        hatirlatici["saat_araligi"] = saat_araligi
+        if hatirlatici.get("aktif") and not hatirlatici.get("sonraki"):
+            hatirlatici["sonraki"] = time.time()
+        hatirlatici_kaydet()
+        await interaction.response.send_message(
+            "Mesaj, aralık, günler ve saat aralığı kaydedildi. Boş günler her gün; boş saat aralığı tüm saatler demektir.",
+            ephemeral=True
+        )
+
+
+class HatirlaticiKanalSelect(discord.ui.ChannelSelect):
+    def __init__(self):
+        super().__init__(placeholder="Hatırlatıcının gönderileceği kanalları seç",
+                         min_values=0, max_values=25,
+                         channel_types=[discord.ChannelType.text, discord.ChannelType.news])
+    async def callback(self, interaction):
+        hatirlatici["kanallar"] = [x.id for x in self.values]
+        hatirlatici_kaydet()
+        await interaction.response.send_message(f"{len(self.values)} kanal kaydedildi.", ephemeral=True)
+
+
+class HatirlaticiKanalButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(label="Hatırlatıcı Kanallarını Seç", style=discord.ButtonStyle.secondary)
+    async def callback(self, interaction):
+        if not await bot_yonetici_mi(interaction.user):
+            await gizli_yanit(interaction, "Bu işlem için yetkin yok."); return
+        view = discord.ui.View(timeout=300)
+        view.add_item(HatirlaticiKanalSelect())
+        await interaction.response.send_message("Hatırlatıcının gönderileceği kanalları seç:", view=view, ephemeral=True)
+
+
+class HatirlaticiSimdiGonderButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(label="Şimdi Gönder", style=discord.ButtonStyle.primary)
+    async def callback(self, interaction):
+        if not await bot_yonetici_mi(interaction.user):
+            await gizli_yanit(interaction, "Bu işlem için yetkin yok."); return
+        if not hatirlatici.get("kanallar"):
+            await gizli_yanit(interaction, "Önce hatırlatıcı kanallarını seçmelisin."); return
+        await interaction.response.defer(ephemeral=True)
+        adet = await hatirlatici_mesajlarini_gonder()
+        # Manuel gönderimden sonra da sayaç, tanımlı aralık kadar ileriden başlasın.
+        hatirlatici["sonraki"] = time.time() + max(60, int(hatirlatici.get("aralik", 5400)))
+        hatirlatici_kaydet()
+        await interaction.followup.send(f"Hatırlatıcı {adet} kanala gönderildi.", ephemeral=True)
+
+
+@tasks.loop(seconds=20)
+async def hatirlatici_dongusu():
+    if not hatirlatici.get("aktif") or time.time() < float(hatirlatici.get("sonraki", 0)):
+        return
+    if not hatirlatici.get("kanallar") or not hatirlatici_zamani_uygun_mu():
+        return
+    await hatirlatici_mesajlarini_gonder()
+    # Aralık, gerçek gönderimden sonra sayılmaya başlar.
+    hatirlatici["sonraki"] = time.time() + max(60, int(hatirlatici.get("aralik", 5400)))
+    hatirlatici_kaydet()
+
+
+@hatirlatici_dongusu.before_loop
+async def hatirlatici_hazirlik():
+    await bot.wait_until_ready()
+
+
+class MesaiDuzenleButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(label="Mesai Düzenle", style=discord.ButtonStyle.secondary)
+
+    async def callback(self, interaction: discord.Interaction):
+        if not await bot_yonetici_mi(interaction.user):
+            await gizli_yanit(interaction, "Bu işlem için yetkin yok.")
+            return
+        await interaction.response.send_modal(MesaiDuzenleModal())
+
+
+class MesaiDuzenleModal(discord.ui.Modal, title="Mesai Sistemi Ayarları"):
+    komut_kanal = discord.ui.TextInput(
+        label="Mesai komut / panel kanal ID",
+        required=True,
+        max_length=25,
+    )
+    log_kanal = discord.ui.TextInput(
+        label="Mesai log / detay kanal ID",
+        required=True,
+        max_length=25,
+    )
+
+    def __init__(self):
+        super().__init__()
+        self.komut_kanal.default = str(mesai_komut_kanal_id())
+        self.log_kanal.default = str(mesai_log_kanal_id())
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            k1 = int(str(self.komut_kanal.value).strip())
+            k2 = int(str(self.log_kanal.value).strip())
+        except ValueError:
+            await interaction.response.send_message("Kanal ID sayi olmali.", ephemeral=True)
+            return
+        mesai_verisi["sistem"]["komut_kanal_id"] = k1
+        mesai_verisi["sistem"]["log_kanal_id"] = k2
+        mesai_kaydet()
+        await interaction.response.send_message(
+            f"Mesai kanallari kaydedildi.\\nKomut: <#{k1}>\\nLog: <#{k2}>",
+            ephemeral=True
+        )
+
 
 class BotMesajAyarButton(discord.ui.Button):
     def __init__(self):
@@ -3734,78 +4344,185 @@ async def oto_cevap_dinle(message):
                 pass
             break
 
+async def kara_islem_log(interaction, islem: str, detay: str):
+    kanal = interaction.guild.get_channel(SS_LOG_KANAL_ID) if interaction.guild else None
+    if kanal is None:
+        try:
+            kanal = await bot.fetch_channel(SS_LOG_KANAL_ID)
+        except discord.HTTPException:
+            return
+    now = int(time.time())
+    view = discord.ui.LayoutView()
+    view.add_item(discord.ui.Container(
+        discord.ui.TextDisplay("## Kara Liste Log"),
+        discord.ui.TextDisplay(
+            f"**Yetkili:** {interaction.user.mention} (@{interaction.user.name})\n"
+            f"**İşlem:** {islem}\n"
+            f"**Detay:** {detay}\n"
+            f"**Kanal:** <#{interaction.channel_id}>\n"
+            f"**Saat:** <t:{now}:F>"
+        ),
+        accent_colour=discord.Color.dark_red()
+    ))
+    try:
+        await kanal.send(view=view, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        pass
+
 kara_group = app_commands.Group(name="kara", description="Kara liste komutları", guild_only=True)
 bot.tree.add_command(kara_group)
 
 def kara_kontrol(interaction):
     return interaction.channel_id == KARA_LISTE_KANAL_ID and kara_yetkili(interaction)
 
+
 async def kara_yanit(interaction, msg):
-    if interaction.response.is_done():
-        await interaction.followup.send(msg, ephemeral=True)
-    else:
-        await interaction.response.send_message(msg, ephemeral=True)
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except discord.HTTPException as e:
+        print(f"kara_yanit hata: {e}")
+
+
+async def _kara_defer(interaction):
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
+        return True
+    except discord.HTTPException as e:
+        print(f"kara defer hata: {e}")
+        return False
+
 
 @kara_group.command(name="liste-ekle", description="Kişiyi kara listeye ekler")
 @app_commands.describe(kisi="Roblox kullanıcı adı", kod="Kodlar, örnek: 1 2 3")
 async def kara_ekle(interaction: discord.Interaction, kisi: str, kod: str):
-    if not kara_kontrol(interaction):
-        await kara_yanit(interaction, "Bu komut yalnızca kara liste kanalında ve yetkili rolde kullanılabilir.")
-        return
-    codes = re.findall(r"[A-Za-z0-9]+", kod)
-    if not codes or any(c not in kara_veri["kodlar"] and c not in {"ddk", "mdk"} for c in codes):
-        await kara_yanit(interaction, "Kodlar 1-9 veya ddk/mdk olmalı.")
-        return
-    kara_veri["kisiler"] = [x for x in kara_veri["kisiler"] if x["isim"].casefold() != kisi.casefold()]
-    kara_veri["kisiler"].append({"isim": kisi.strip(), "kodlar": list(dict.fromkeys(codes))})
-    kara_kaydet()
-    await kara_liste_guncelle(interaction.guild, interaction.guild.get_channel(KARA_LISTE_KANAL_ID))
-    await kara_yanit(interaction, f"{kisi} kara listeye eklendi.")
+    try:
+        if not kara_kontrol(interaction):
+            await kara_yanit(interaction, "Bu komut yalnızca kara liste kanalında ve yetkili rolde kullanılabilir.")
+            return
+        if not await _kara_defer(interaction):
+            return
+        codes = re.findall(r"[A-Za-z0-9]+", kod)
+        if not codes or any(c not in kara_veri["kodlar"] and c not in {"ddk", "mdk"} for c in codes):
+            await interaction.followup.send("Kodlar 1-9 veya ddk/mdk olmalı.", ephemeral=True)
+            return
+        kara_veri["kisiler"] = [x for x in kara_veri["kisiler"] if x["isim"].casefold() != kisi.casefold()]
+        kara_veri["kisiler"].append({"isim": kisi.strip(), "kodlar": list(dict.fromkeys(codes))})
+        kara_kaydet()
+        try:
+            await kara_liste_guncelle(interaction.guild, interaction.guild.get_channel(KARA_LISTE_KANAL_ID))
+        except Exception as e:
+            print(f"kara_liste_guncelle: {e}")
+            await interaction.followup.send(f"{kisi} kaydedildi ama kanal mesaji guncellenemedi: {e}", ephemeral=True)
+            try:
+                await kara_islem_log(interaction, "liste-ekle", f"{kisi} | kod: {kod}")
+            except Exception:
+                pass
+            return
+        await interaction.followup.send(f"{kisi} kara listeye eklendi.", ephemeral=True)
+        try:
+            await kara_islem_log(interaction, "liste-ekle", f"{kisi} | kod: {kod}")
+        except Exception as e:
+            print(f"kara log: {e}")
+    except Exception as e:
+        print(f"kara_ekle: {e}")
+        try:
+            await kara_yanit(interaction, f"Hata: {e}")
+        except Exception:
+            pass
+
 
 @kara_group.command(name="liste-cikar", description="Kişiyi kara listeden çıkarır")
 @app_commands.describe(kisi="Roblox kullanıcı adı")
 async def kara_cikar(interaction: discord.Interaction, kisi: str):
-    if not kara_kontrol(interaction):
-        await kara_yanit(interaction, "Bu komut yalnızca kara liste kanalında ve yetkili rolde kullanılabilir.")
-        return
-    kara_veri["kisiler"] = [x for x in kara_veri["kisiler"] if x["isim"].casefold() != kisi.casefold()]
-    kara_kaydet()
-    await kara_liste_guncelle(interaction.guild, interaction.guild.get_channel(KARA_LISTE_KANAL_ID))
-    await kara_yanit(interaction, f"{kisi} kara listeden çıkarıldı.")
+    try:
+        if not kara_kontrol(interaction):
+            await kara_yanit(interaction, "Bu komut yalnızca kara liste kanalında ve yetkili rolde kullanılabilir.")
+            return
+        if not await _kara_defer(interaction):
+            return
+        kara_veri["kisiler"] = [x for x in kara_veri["kisiler"] if x["isim"].casefold() != kisi.casefold()]
+        kara_kaydet()
+        try:
+            await kara_liste_guncelle(interaction.guild, interaction.guild.get_channel(KARA_LISTE_KANAL_ID))
+        except Exception as e:
+            print(f"kara_liste_guncelle: {e}")
+            await interaction.followup.send(f"{kisi} cikarildi ama kanal mesaji guncellenemedi: {e}", ephemeral=True)
+            try:
+                await kara_islem_log(interaction, "liste-cikar", kisi)
+            except Exception:
+                pass
+            return
+        await interaction.followup.send(f"{kisi} kara listeden çıkarıldı.", ephemeral=True)
+        try:
+            await kara_islem_log(interaction, "liste-cikar", kisi)
+        except Exception as e:
+            print(f"kara log: {e}")
+    except Exception as e:
+        print(f"kara_cikar: {e}")
+        try:
+            await kara_yanit(interaction, f"Hata: {e}")
+        except Exception:
+            pass
+
 
 async def kara_isim_komut(interaction, name, add, kind):
-    if not kara_kontrol(interaction):
-        await kara_yanit(interaction, "Bu komut yalnızca kara liste kanalında ve yetkili rolde kullanılabilir.")
-        return
-    field = "gruplar" if kind == "grup" else "kamplar"
-    if add:
-        if name not in kara_veri[field]:
-            kara_veri[field].append(name)
-    else:
-        kara_veri[field] = [x for x in kara_veri[field] if x.casefold() != name.casefold()]
-    kara_kaydet()
-    await kara_liste_guncelle(interaction.guild, interaction.guild.get_channel(KARA_LISTE_KANAL_ID))
-    await kara_yanit(interaction, f"{kind.title()} {'eklendi' if add else 'çıkarıldı'}: {name}")
+    try:
+        if not kara_kontrol(interaction):
+            await kara_yanit(interaction, "Bu komut yalnızca kara liste kanalında ve yetkili rolde kullanılabilir.")
+            return
+        if not await _kara_defer(interaction):
+            return
+        field = "gruplar"
+        if add:
+            if name not in kara_veri[field]:
+                kara_veri[field].append(name)
+        else:
+            kara_veri[field] = [x for x in kara_veri[field] if x.casefold() != name.casefold()]
+        kara_kaydet()
+        try:
+            await kara_liste_guncelle(interaction.guild, interaction.guild.get_channel(KARA_LISTE_KANAL_ID))
+        except Exception as e:
+            print(f"kara_liste_guncelle: {e}")
+            await interaction.followup.send(
+                f"{kind.title()} {'eklendi' if add else 'çıkarıldı'} ama liste guncellenemedi: {e}",
+                ephemeral=True,
+            )
+            try:
+                await kara_islem_log(interaction, f"{kind}-{'ekle' if add else 'cikar'}", name)
+            except Exception:
+                pass
+            return
+        await interaction.followup.send(
+            f"{kind.title()} {'eklendi' if add else 'çıkarıldı'}: {name}",
+            ephemeral=True,
+        )
+        try:
+            await kara_islem_log(interaction, f"{kind}-{'ekle' if add else 'cikar'}", name)
+        except Exception as e:
+            print(f"kara log: {e}")
+    except Exception as e:
+        print(f"kara_isim_komut: {e}")
+        try:
+            await kara_yanit(interaction, f"Hata: {e}")
+        except Exception:
+            pass
 
-@kara_group.command(name="grup-ekle", description="Kara listeye grup ekler")
+
+@kara_group.command(name="grup-kamp-ekle", description="Kara listeye grup/kamp ekler")
 @app_commands.describe(isim="Grup adı")
 async def kara_grup_ekle(interaction: discord.Interaction, isim: str):
     await kara_isim_komut(interaction, isim, True, "grup")
 
-@kara_group.command(name="grup-cikar", description="Kara listeden grup çıkarır")
+
+@kara_group.command(name="grup-kamp-cikar", description="Kara listeden grup/kamp çıkarır")
 @app_commands.describe(isim="Grup adı")
 async def kara_grup_cikar(interaction: discord.Interaction, isim: str):
     await kara_isim_komut(interaction, isim, False, "grup")
 
-@kara_group.command(name="kamp-ekle", description="Kara listeye kamp ekler")
-@app_commands.describe(isim="Kamp adı")
-async def kara_kamp_ekle(interaction: discord.Interaction, isim: str):
-    await kara_isim_komut(interaction, isim, True, "kamp")
-
-@kara_group.command(name="kamp-cikar", description="Kara listeden kamp çıkarır")
-@app_commands.describe(isim="Kamp adı")
-async def kara_kamp_cikar(interaction: discord.Interaction, isim: str):
-    await kara_isim_komut(interaction, isim, False, "kamp")
 
 class TagActiveButton(discord.ui.Button):
     def __init__(self, end_time, sayi=0):
@@ -4165,6 +4882,193 @@ async def slash_mesai_sifirla(
             )
 
 
+
+# ---------------- Yalnızca bot sahibinin kullanabildiği /rol ver ve /rol al ----------------
+rol_group = app_commands.Group(name="rol", description="Bot sahibine özel rol yönetimi", guild_only=True)
+bot.tree.add_command(rol_group)
+
+
+async def rol_komut_logu(guild, islemci, hedef, roller, islem):
+    """Bot sahibi /rol komutlarıyla yapılan değişiklikleri rol log kanalına yollar."""
+    kanal = guild.get_channel(ROL_LOG_KANAL_ID)
+    if kanal is None:
+        try:
+            kanal = await bot.fetch_channel(ROL_LOG_KANAL_ID)
+        except (discord.HTTPException, discord.NotFound, discord.Forbidden):
+            return
+
+    rol_listesi = list(roller)
+    if not rol_listesi:
+        return
+
+    simdi = int(time.time())
+    renk = discord.Color.gold() if islem == "Verildi" else discord.Color.orange()
+    embed = discord.Embed(
+        title=f"Rol Log — {islem}",
+        description=(
+            f"**İşlemi yapan:** {islemci.mention} (`{islemci.id}`)\n"
+            f"**Hedef üye:** {hedef.mention} (`{hedef.id}`)\n"
+            f"**Roller ({len(rol_listesi)}):** "
+            + ", ".join(rol.mention for rol in rol_listesi)
+            + f"\n**Saat:** <t:{simdi}:F> (<t:{simdi}:R>)"
+        ),
+        color=renk,
+        timestamp=datetime.datetime.now(datetime.timezone.utc)
+    )
+    try:
+        await kanal.send(
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+    except discord.HTTPException as e:
+        print(f"Rol komut logu gönderilemedi: {e}")
+
+
+@rol_group.command(name="ver", description="Bir üyeye rol verir (yalnızca bot sahibi)")
+@app_commands.describe(uye="Rol verilecek üye", rol="Verilecek rol")
+async def rol_ver_sahip(interaction: discord.Interaction, uye: discord.Member, rol: discord.Role):
+    if interaction.user.id != OWNER_ID:
+        await gizli_yanit(interaction, "Bu komutu yalnızca bot sahibi kullanabilir.")
+        return
+    bot_member = interaction.guild.me
+    if bot_member is None or rol >= bot_member.top_role:
+        await gizli_yanit(interaction, "Botun en yüksek rolünden yüksek veya eşit rol verilemez.")
+        return
+    try:
+        await uye.add_roles(rol, reason=f"Bot sahibi komutu: {interaction.user}")
+        await rol_komut_logu(interaction.guild, interaction.user, uye, [rol], "Verildi")
+        await gizli_yanit(interaction, f"{uye.mention} üyesine {rol.mention} rolü verildi.")
+    except discord.HTTPException as e:
+        await gizli_yanit(interaction, f"Rol verilemedi: {e}")
+
+@rol_group.command(name="al", description="Bir üyeden rol alır (yalnızca bot sahibi)")
+@app_commands.describe(uye="Rolü alınacak üye", rol="Alınacak rol")
+async def rol_al_sahip(interaction: discord.Interaction, uye: discord.Member, rol: discord.Role):
+    if interaction.user.id != OWNER_ID:
+        await gizli_yanit(interaction, "Bu komutu yalnızca bot sahibi kullanabilir.")
+        return
+    bot_member = interaction.guild.me
+    if bot_member is None or rol >= bot_member.top_role:
+        await gizli_yanit(interaction, "Botun en yüksek rolünden yüksek veya eşit rol alınamaz.")
+        return
+    try:
+        await uye.remove_roles(rol, reason=f"Bot sahibi komutu: {interaction.user}")
+        await rol_komut_logu(interaction.guild, interaction.user, uye, [rol], "Alındı")
+        await gizli_yanit(interaction, f"{uye.mention} üyesinden {rol.mention} rolü alındı.")
+    except discord.HTTPException as e:
+        await gizli_yanit(interaction, f"Rol alınamadı: {e}")
+
+
+
+
+class TopluRolSecim(discord.ui.RoleSelect):
+    def __init__(self, uye: discord.Member, islem: str):
+        super().__init__(
+            placeholder="Verilecek / alınacak rolleri seç (en fazla 25)",
+            min_values=1,
+            max_values=25,
+            row=0
+        )
+        self.uye = uye
+        self.islem = islem
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != OWNER_ID:
+            await gizli_yanit(interaction, "Bu işlemi yalnızca bot sahibi kullanabilir.")
+            return
+
+        bot_member = interaction.guild.me
+        if bot_member is None:
+            await gizli_yanit(interaction, "Bot üyesi bilgisi alınamadı.")
+            return
+
+        secilenler = list(self.values)
+        uygun = [
+            rol for rol in secilenler
+            if not rol.is_default()
+            and not rol.managed
+            and rol < bot_member.top_role
+        ]
+        uygun_idler = {rol.id for rol in uygun}
+        uygun_olmayan = [rol for rol in secilenler if rol.id not in uygun_idler]
+
+        if not uygun:
+            await gizli_yanit(
+                interaction,
+                "Seçilen rollerin hiçbiri verilebilir/alınabilir durumda değil. "
+                "Botun rolünden yüksek/eşit, @everyone veya entegrasyon rolleri seçilemez."
+            )
+            return
+
+        try:
+            if self.islem == "ver":
+                await self.uye.add_roles(
+                    *uygun,
+                    reason=f"Bot sahibi toplu rol verme: {interaction.user}"
+                )
+                eylem = "verildi"
+            else:
+                await self.uye.remove_roles(
+                    *uygun,
+                    reason=f"Bot sahibi toplu rol alma: {interaction.user}"
+                )
+                eylem = "alındı"
+
+            await rol_komut_logu(
+                interaction.guild,
+                interaction.user,
+                self.uye,
+                uygun,
+                "Verildi" if self.islem == "ver" else "Alındı"
+            )
+            isimler = ", ".join(rol.name for rol in uygun)
+            mesaj = f"{self.uye.mention} üyesine {len(uygun)} rol {eylem}: {isimler}"
+            if uygun_olmayan:
+                mesaj += (
+                    "\n\nAtlanan roller: "
+                    + ", ".join(rol.name for rol in uygun_olmayan)
+                    + "\n(Bot rol hiyerarşisi veya yönetilen rol kısıtlaması.)"
+                )
+            await gizli_yanit(interaction, mesaj)
+            self.view.stop()
+        except discord.Forbidden:
+            await gizli_yanit(interaction, "Discord izin vermedi. Botun Rolleri Yönet iznini ve rol sıralamasını kontrol et.")
+        except discord.HTTPException as e:
+            await gizli_yanit(interaction, f"Toplu rol işlemi başarısız: {e}")
+
+
+class TopluRolView(discord.ui.View):
+    def __init__(self, uye: discord.Member, islem: str):
+        super().__init__(timeout=180)
+        self.add_item(TopluRolSecim(uye, islem))
+
+
+@rol_group.command(name="ver-toplu", description="Bir üyeye seçtiğin birden fazla rolü verir (yalnızca bot sahibi)")
+@app_commands.describe(uye="Rollerin verileceği üye")
+async def rol_ver_toplu_sahip(interaction: discord.Interaction, uye: discord.Member):
+    if interaction.user.id != OWNER_ID:
+        await gizli_yanit(interaction, "Bu komutu yalnızca bot sahibi kullanabilir.")
+        return
+    await interaction.response.send_message(
+        f"{uye.mention} üyesine verilecek rolleri seç:",
+        view=TopluRolView(uye, "ver"),
+        ephemeral=True
+    )
+
+
+@rol_group.command(name="al-toplu", description="Bir üyeden seçtiğin birden fazla rolü alır (yalnızca bot sahibi)")
+@app_commands.describe(uye="Rollerin alınacağı üye")
+async def rol_al_toplu_sahip(interaction: discord.Interaction, uye: discord.Member):
+    if interaction.user.id != OWNER_ID:
+        await gizli_yanit(interaction, "Bu komutu yalnızca bot sahibi kullanabilir.")
+        return
+    await interaction.response.send_message(
+        f"{uye.mention} üyesinden alınacak rolleri seç:",
+        view=TopluRolView(uye, "al"),
+        ephemeral=True
+    )
+
+
 # =========================
 # ROL LOG SİSTEMİ
 # =========================
@@ -4200,6 +5104,10 @@ async def on_member_update(before: discord.Member, after: discord.Member):
                 break
     except discord.HTTPException:
         pass
+
+    # Botun kendi rol islemlerini loglama (SS onay vb.)
+    if islemci is not None and bot.user is not None and islemci.id == bot.user.id:
+        return
 
     now = int(time.time())
     islemci_txt = (
@@ -4527,6 +5435,324 @@ async def slash_sunucular(interaction: discord.Interaction):
 
     await interaction.response.send_message(embeds=embeds, ephemeral=False)
 
+
+
+
+# =========================
+# LIKE FAVORI / SS ONAY
+# =========================
+
+class SsOnayButton(discord.ui.Button):
+    def __init__(self, ss_id: str):
+        super().__init__(
+            label="Onayla",
+            style=discord.ButtonStyle.success,
+            custom_id=f"ss:onay:{ss_id}"
+        )
+        self.ss_id = ss_id
+
+    async def callback(self, interaction: discord.Interaction):
+        if not any(r.id == SS_YETKILI_ROL_ID for r in getattr(interaction.user, "roles", [])):
+            await gizli_yanit(interaction, "Bu işlem için Like Favori Yetkilisi rolün yok.")
+            return
+        data = ss_veri.get(self.ss_id)
+        if not data or data.get("bitti"):
+            await gizli_yanit(interaction, "Bu SS kaydı bulunamadı veya işlenmiş.")
+            return
+
+        data["bitti"] = True
+        ss_kaydet()
+
+        guild = interaction.guild
+        member = guild.get_member(int(data["user_id"])) if guild else None
+        if member is None and guild:
+            try:
+                member = await guild.fetch_member(int(data["user_id"]))
+            except discord.HTTPException:
+                member = None
+
+        if member:
+            rol = guild.get_role(SS_VERILECEK_ROL_ID)
+            if rol:
+                try:
+                    await member.add_roles(rol, reason=f"Like Favori SS onay — {interaction.user}")
+                except discord.HTTPException as e:
+                    print(f"SS rol verilemedi: {e}")
+
+        # SS fotografinda onay emojisi
+        if guild and data.get("channel_id") and data.get("ss_message_id"):
+            try:
+                ss_ch = guild.get_channel(int(data["channel_id"]))
+                if ss_ch is None:
+                    ss_ch = await bot.fetch_channel(int(data["channel_id"]))
+                ss_msg = await ss_ch.fetch_message(int(data["ss_message_id"]))
+                for emoji in ("✅", "👍"):
+                    try:
+                        await ss_msg.add_reaction(emoji)
+                        break
+                    except discord.HTTPException:
+                        continue
+            except discord.HTTPException as e:
+                print(f"SS emoji eklenemedi: {e}")
+
+        try:
+            await interaction.message.delete()
+        except discord.HTTPException:
+            pass
+
+        log_ch = None
+        if guild:
+            log_ch = guild.get_channel(SS_LOG_KANAL_ID)
+            if log_ch is None:
+                try:
+                    log_ch = await bot.fetch_channel(SS_LOG_KANAL_ID)
+                except discord.HTTPException:
+                    log_ch = None
+        if log_ch:
+            try:
+                await log_ch.send(
+                    f"{interaction.user.mention} isimli yetkili <@{data['user_id']}> isimli kişinin Like Favori dosyasını **kabul etti**."
+                )
+            except discord.HTTPException as e:
+                print(f"SS log hatasi: {e}")
+
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("SS onaylandı, rol verildi.", ephemeral=True)
+        except discord.HTTPException:
+            pass
+
+
+class SsRedButton(discord.ui.Button):
+    def __init__(self, ss_id: str):
+        super().__init__(
+            label="Reddet",
+            style=discord.ButtonStyle.danger,
+            custom_id=f"ss:red:{ss_id}"
+        )
+        self.ss_id = ss_id
+
+    async def callback(self, interaction: discord.Interaction):
+        if not any(r.id == SS_YETKILI_ROL_ID for r in getattr(interaction.user, "roles", [])):
+            await gizli_yanit(interaction, "Bu işlem için Like Favori Yetkilisi rolün yok.")
+            return
+        data = ss_veri.get(self.ss_id)
+        if not data or data.get("bitti"):
+            await gizli_yanit(interaction, "Bu SS kaydı bulunamadı veya işlenmiş.")
+            return
+
+        data["bitti"] = True
+        ss_kaydet()
+
+        guild = interaction.guild
+        ch = None
+        if guild and data.get("channel_id"):
+            ch = guild.get_channel(int(data["channel_id"]))
+        if ch and data.get("ss_message_id"):
+            try:
+                msg = await ch.fetch_message(int(data["ss_message_id"]))
+                await msg.delete()
+            except discord.HTTPException:
+                pass
+
+        try:
+            await interaction.message.delete()
+        except discord.HTTPException:
+            pass
+
+        log_ch = None
+        if guild:
+            log_ch = guild.get_channel(SS_LOG_KANAL_ID)
+            if log_ch is None:
+                try:
+                    log_ch = await bot.fetch_channel(SS_LOG_KANAL_ID)
+                except discord.HTTPException:
+                    log_ch = None
+        if log_ch:
+            try:
+                await log_ch.send(
+                    f"{interaction.user.mention} isimli yetkili <@{data['user_id']}> isimli kişinin Like Favori dosyasını **reddetti**."
+                )
+            except discord.HTTPException as e:
+                print(f"SS log hatasi: {e}")
+
+        # SS atan kisiye DM
+        try:
+            uye = await bot.fetch_user(int(data["user_id"]))
+            await uye.send(
+                f"{interaction.user.mention} adlı yetkili Like Favori SS'inizi **reddetti**.\n"
+                f"Oyuna like atıp favorilere aldığınızdan emin olup **güncel bir SS** ile tekrardan deneyin."
+            )
+        except Exception as e:
+            print(f"SS red DM hatasi: {e}")
+
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("SS reddedildi ve silindi.", ephemeral=True)
+        except discord.HTTPException:
+            pass
+
+
+class SsOnayView(discord.ui.View):
+    """Klasik View — V2 Layout yerine daha uyumlu."""
+    def __init__(self, ss_id: str, user_id: int = 0):
+        super().__init__(timeout=None)
+        self.ss_id = ss_id
+        self.add_item(SsOnayButton(ss_id))
+        self.add_item(SsRedButton(ss_id))
+
+
+def ss_embed(user_id: int) -> discord.Embed:
+    emb = discord.Embed(
+        title="Like Favori SS Onay",
+        description=(
+            f"<@{user_id}> Like Favori Yetkilisi rolüne sahip olan birisi "
+            f"SS'inizi onaylarsa **Oyun Like Favori** rolünüz verilecektir. "
+            f"Reddedilirse SS'iniz silinip rolünüz verilmeyecektir."
+        ),
+        color=discord.Color.green(),
+    )
+    return emb
+
+
+@bot.listen("on_message")
+async def ss_kanal_dinle(message: discord.Message):
+    if message.author.bot or not message.guild:
+        return
+    if message.channel.id != SS_KANAL_ID:
+        return
+    if message.guild.id != GUILD_ID:
+        return
+    if not ayar_acik("like_favori"):
+        print("SS: like_favori kapali")
+        return
+
+    # Sadece dosya; metin-only sil
+    if not message.attachments:
+        try:
+            await message.delete()
+            print(f"SS: metin mesaj silindi ({message.author})")
+        except discord.HTTPException as e:
+            print(f"SS: metin silinemedi (izin?): {e}")
+        return
+
+    ss_id = str(message.id)
+    ss_veri[ss_id] = {
+        "user_id": message.author.id,
+        "channel_id": message.channel.id,
+        "ss_message_id": message.id,
+        "bitti": False,
+    }
+    ss_kaydet()
+
+    content = f"<@&{SS_YETKILI_ROL_ID}>"
+    view = SsOnayView(ss_id, message.author.id)
+    try:
+        panel = await message.channel.send(
+            content=content,
+            embed=ss_embed(message.author.id),
+            view=view,
+            allowed_mentions=discord.AllowedMentions(roles=[discord.Object(id=SS_YETKILI_ROL_ID)])
+        )
+        ss_veri[ss_id]["panel_message_id"] = panel.id
+        ss_kaydet()
+        bot.add_view(SsOnayView(ss_id, message.author.id))
+        print(f"SS: panel gonderildi msg={ss_id}")
+    except discord.HTTPException as e:
+        print(f"SS: panel gonderilemedi: {e}")
+
+
+# =========================
+# /komutlar — komut ac/kapa
+# =========================
+
+# Her zaman acik kalacak komutlar
+KOMUT_KORUNAN = {"komutlar", "kontrol-paneli"}
+
+
+@bot.tree.interaction_check
+async def global_komut_check(interaction: discord.Interaction) -> bool:
+    if interaction.type != discord.InteractionType.application_command:
+        return True
+    cmd = interaction.command
+    if cmd is None:
+        return True
+    ad = cmd.qualified_name
+    if ad in KOMUT_KORUNAN or ad.startswith("kara "):
+        return True
+    if komut_acik(ad):
+        return True
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send("Bu komut şu an **kapalı**.", ephemeral=True)
+        else:
+            await interaction.response.send_message("Bu komut şu an **kapalı**.", ephemeral=True)
+    except discord.HTTPException:
+        pass
+    return False
+
+
+class KomutToggleButton(discord.ui.Button):
+    def __init__(self, ad: str, acik: bool):
+        self.ad = ad
+        super().__init__(
+            label=f"{ad}: {'Açık' if acik else 'Kapalı'}",
+            style=discord.ButtonStyle.success if acik else discord.ButtonStyle.danger
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        if not await bot_yonetici_mi(interaction.user):
+            await gizli_yanit(interaction, "Yetkin yok.")
+            return
+        if self.ad in KOMUT_KORUNAN:
+            await gizli_yanit(interaction, "Bu komut kapatılamaz.")
+            return
+        komut_degistir(self.ad)
+        await interaction.response.edit_message(view=KomutlarView())
+
+
+class KomutlarView(discord.ui.LayoutView):
+    def __init__(self):
+        super().__init__(timeout=300)
+        # Bilinen komut listesi
+        komutlar = sorted({
+            "aktif", "mesai-sistem-baslat", "mesai-sistem-bitir", "mesai-gor", "mesai-sifirla",
+            "mod-tag", "yoklama", "roller", "sunucular",
+            "kontrol-paneli", "whitelist-panel", "komutlar",
+            "kara liste-ekle", "kara liste-cikar", "kara grup-kamp-ekle", "kara grup-kamp-cikar",
+            "çekiliş başlat", "çekiliş bitir", "çekiliş yeniden",
+        })
+        satirlar = []
+        for ad in komutlar:
+            if ad in KOMUT_KORUNAN:
+                durum = "🟢 Açık (kilitli)"
+            else:
+                durum = "🟢 Açık" if komut_acik(ad) else "🔴 Kapalı"
+            satirlar.append(f"`/{ad}` — {durum}")
+
+        self.add_item(discord.ui.Container(
+            discord.ui.TextDisplay("## Komutlar"),
+            discord.ui.TextDisplay("\n".join(satirlar)),
+            discord.ui.Separator(),
+            accent_colour=discord.Color.blurple()
+        ))
+
+        # Toggle butonlari — sayfa basina max ~8
+        toggle_edilebilir = [k for k in komutlar if k not in KOMUT_KORUNAN]
+        for i in range(0, min(len(toggle_edilebilir), 12), 3):
+            grup = toggle_edilebilir[i:i+3]
+            self.add_item(discord.ui.ActionRow(*[
+                KomutToggleButton(ad, komut_acik(ad)) for ad in grup
+            ]))
+
+
+@bot.tree.command(name="komutlar", description="Bot komutlarını listeler ve açıp kapatır")
+@app_commands.guild_only()
+async def slash_komutlar(interaction: discord.Interaction):
+    if not await bot_yonetici_mi(interaction.user):
+        await gizli_yanit(interaction, "Bu komutu kullanma yetkin yok.")
+        return
+    await interaction.response.send_message(view=KomutlarView(), ephemeral=True)
 
 
 if not TOKEN or TOKEN == "YENI_TOKEN_BURAYA":
